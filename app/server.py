@@ -36,6 +36,12 @@ from pathlib import Path
 from aiohttp import web
 
 from .generator import LocalGenerator
+from .probe import (
+    ProbeConfig,
+    ProbeManager,
+    WriteTimeout,
+    drain_queue,
+)
 from .stopword import StopWordFilter
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -406,6 +412,87 @@ async def _healthz(_request: web.Request) -> web.Response:
     return web.json_response({"status": "ok"})
 
 
+# ---------------------------------------------------------------------------
+# SSE probe rounds (proxy buffering comparison, independent of the model queue)
+# ---------------------------------------------------------------------------
+
+
+async def _probe_config(request: web.Request) -> web.Response:
+    manager: ProbeManager = request.app[PROBE_KEY]
+    return _json_response(manager.config.snapshot())
+
+
+async def _create_probe_round(request: web.Request) -> web.Response:
+    manager: ProbeManager = request.app[PROBE_KEY]
+    round_obj = manager.create_round()
+    return _json_response(
+        {
+            "round_id": round_obj.id,
+            "state": round_obj.state,
+            "probe_count": manager.config.probe_count,
+            "interval_ms": manager.config.interval_ms,
+            "wait_timeout_s": manager.config.wait_timeout_s,
+            "proxy_public_url": manager.config.proxy_public_url,
+            "direct_stream_url": f"/api/probe/rounds/{round_obj.id}/events?role=direct",
+            "proxy_stream_path": f"/api/probe/rounds/{round_obj.id}/events?role=proxy",
+        },
+        status=201,
+    )
+
+
+async def _probe_round_status(request: web.Request) -> web.Response:
+    manager: ProbeManager = request.app[PROBE_KEY]
+    round_obj = manager.rounds.get(request.match_info["round_id"])
+    if round_obj is None:
+        raise web.HTTPNotFound(text="探测轮次不存在")
+    return _json_response(round_obj.snapshot())
+
+
+async def _probe_events(request: web.Request) -> web.StreamResponse:
+    manager: ProbeManager = request.app[PROBE_KEY]
+    round_id = request.match_info["round_id"]
+    # A browser on the direct page sends role=direct explicitly; the local
+    # proxy always attaches X-Probe-Role: proxy when forwarding this path.
+    role = request.query.get("role")
+    if role is None and request.headers.get("X-Probe-Role", "").lower() == "proxy":
+        role = "proxy"
+    if role not in ("direct", "proxy"):
+        raise web.HTTPBadRequest(text="role 只能是 direct 或 proxy")
+
+    round_obj, queue = await manager.subscribe(round_id, role)
+
+    response = web.StreamResponse(
+        status=200,
+        headers={
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+    await response.prepare(request)
+    try:
+        await drain_queue(response, queue)
+    except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError, WriteTimeout):
+        pass
+    finally:
+        manager.unsubscribe(round_id, role)
+        try:
+            await response.write_eof()
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+    return response
+
+
+async def _probe_ctx(app: web.Application):
+    manager = ProbeManager(app[PROBE_CONFIG_KEY])
+    app[PROBE_KEY] = manager
+    try:
+        yield
+    finally:
+        await manager.stop()
+
+
 async def _gateway_ctx(app: web.Application):
     gateway = Gateway(app[GENERATOR_KEY])
     app[GATEWAY_KEY] = gateway
@@ -418,12 +505,16 @@ async def _gateway_ctx(app: web.Application):
 
 GENERATOR_KEY: web.AppKey = web.AppKey("generator", object)
 GATEWAY_KEY: web.AppKey = web.AppKey("gateway", Gateway)
+PROBE_CONFIG_KEY: web.AppKey = web.AppKey("probe_config", ProbeConfig)
+PROBE_KEY: web.AppKey = web.AppKey("probe_manager", ProbeManager)
 
 
-def create_app(generator=None) -> web.Application:
+def create_app(generator=None, probe_config: ProbeConfig | None = None) -> web.Application:
     app = web.Application(client_max_size=64 * 1024)
     app[GENERATOR_KEY] = generator or LocalGenerator.from_env()
+    app[PROBE_CONFIG_KEY] = probe_config or ProbeConfig.from_env()
     app.cleanup_ctx.append(_gateway_ctx)
+    app.cleanup_ctx.append(_probe_ctx)
     app.router.add_get("/", _index)
     app.router.add_get("/healthz", _healthz)
     app.router.add_static("/static/", STATIC_DIR)
@@ -432,6 +523,10 @@ def create_app(generator=None) -> web.Application:
     app.router.add_get("/api/jobs/{job_id}/events", _stream_events)
     app.router.add_post("/api/jobs/{job_id}/pause", _pause)
     app.router.add_post("/api/jobs/{job_id}/resume", _resume)
+    app.router.add_get("/api/probe/config", _probe_config)
+    app.router.add_post("/api/probe/rounds", _create_probe_round)
+    app.router.add_get("/api/probe/rounds/{round_id}", _probe_round_status)
+    app.router.add_get("/api/probe/rounds/{round_id}/events", _probe_events)
     return app
 
 

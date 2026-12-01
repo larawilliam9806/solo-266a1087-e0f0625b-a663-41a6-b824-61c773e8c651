@@ -70,16 +70,22 @@ function makeElement(tag = "div") {
 }
 
 const ids = {};
-for (const id of ["jobs", "prompt", "stopwords", "start", "clear", "queueInfo", "notice", "toast"]) {
+for (const id of ["jobs", "prompt", "stopwords", "start", "clear", "queueInfo", "notice", "toast",
+                   "probeStart", "probeClear", "probeMode", "proxyBase", "probeCards"]) {
   ids[id] = makeElement();
   elements.set(id, ids[id]);
 }
+ids.proxyBase.value = "http://127.0.0.1:8091";
 globalThis.document = {
   getElementById: (id) => ids[id] || makeElement(),
   createElement: (tag) => makeElement(tag),
 };
 globalThis.window = { addEventListener() {}, innerHeight: 900 };
 globalThis.setInterval = () => 0;  // no background polling in this harness
+const nativeSetTimeout = globalThis.setTimeout;
+const nativeClearTimeout = globalThis.clearTimeout;
+globalThis.setTimeout = nativeSetTimeout;
+globalThis.clearTimeout = nativeClearTimeout;
 
 // ---------- EventSource over fetch ----------
 class StubEventSource {
@@ -90,11 +96,16 @@ class StubEventSource {
     this.readyState = 0;
     this.listeners = {};
     this.lastEventId = "";
+    this._controller = new AbortController();
     StubEventSource.instances.push(this);
     this._run();
   }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-  close() { this.readyState = StubEventSource.CLOSED; this._closed = true; }
+  close() {
+    this.readyState = StubEventSource.CLOSED;
+    this._closed = true;
+    this._controller.abort();
+  }
   _emit(type, data, id) {
     if (this._closed) return;
     this.lastEventId = id;
@@ -103,7 +114,8 @@ class StubEventSource {
   async _run() {
     try {
       this.readyState = 1;
-      const resp = await fetch(BASE + this.url);
+      const finalUrl = this.url.startsWith("http") ? this.url : BASE + this.url;
+      const resp = await fetch(finalUrl, { signal: this._controller.signal });
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -232,6 +244,82 @@ async function main() {
   }
   assert(/自然结束/.test(a.querySelector(".badge").textContent), "第一条完成");
   assert(/自然结束/.test(b.querySelector(".badge").textContent), "第二条随后完成");
+
+  // ---------------- SSE probe comparison ----------------
+  const sleep2 = sleep;
+
+  // Release the reply-job SSE streams first: a stubbed EventSource that never
+  // aborts its fetch would otherwise hold undici connections open and starve
+  // the probe streams below.
+  ids.clear.dispatch("click");
+  await sleep2(100);
+
+  // Wait until the probe EventSources of the latest round close.  We poll the
+  // (cheap) stub state rather than the stub DOM: in this headless harness a
+  // tight querySelector loop starves undici's socket pumping, which a real
+  // browser never does.
+  async function waitForProbeStreams(roundsBefore) {
+    for (let i = 0; i < 200; i++) {
+      await sleep2(50);
+      const probeStreams = StubEventSource.instances.filter(
+        (s) => s.url.includes("/probe/rounds/")
+      );
+      if (probeStreams.length > roundsBefore * 2
+          && probeStreams.every((s) => s.readyState === StubEventSource.CLOSED)) {
+        return;
+      }
+    }
+  }
+
+  // Pure verdict logic: the same judge the page uses for its badge.
+  const judge = window.ProbeJudge;
+  const spread = [0, 1, 2, 3, 4].map((seq) => ({ seq, t: seq * 200 }));
+  const burst = [0, 1, 2, 3, 4].map((seq) => ({ seq, t: seq * 5 }));
+  let v = judge.computeVerdict(spread, burst, 5);
+  assert(v.verdict === "buffered", "直连逐条 + 代理集中 => 提示代理缓冲");
+  v = judge.computeVerdict(spread, spread, 5);
+  assert(v.verdict === "clean", "两路都逐条 => 未见缓冲");
+  v = judge.computeVerdict(spread, burst.slice(0, 2), 5);
+  assert(v.verdict === "unknown" && v.reason.includes("超时未收齐"),
+    "少收探针 => 无法判定（超时未收齐）");
+  v = judge.computeVerdict(spread, [0, 1, 2, 4, 3].map((seq, i) => ({ seq, t: i * 200 })), 5);
+  assert(v.verdict === "unknown", "序号乱序 => 无法判定");
+
+  // Full page flow, buffer mode: the proxy must make the proxy path burst.
+  ids.probeMode.value = "buffer";
+  const cardsBefore = ids.probeCards.children.length;
+  const probeRoundsBefore = StubEventSource.instances.filter(
+    (s) => s.url.includes("/probe/rounds/")
+  ).length / 2;
+  ids.probeStart.dispatch("click");
+  await waitForProbeStreams(probeRoundsBefore);
+  assert(ids.probeCards.children.length === cardsBefore + 1, "页面创建了一张对照卡片");
+  const probeCard = ids.probeCards.children[ids.probeCards.children.length - 1];
+  assert(/提示代理缓冲/.test(probeCard.querySelector(".verdict").textContent),
+    "整轮缓冲模式下卡片判定为提示代理缓冲");
+  const directLog = probeCard.querySelector(".plog-direct").textContent;
+  const proxyLog = probeCard.querySelector(".plog-proxy").textContent;
+  assert([0, 1, 2, 3, 4].every((seq) => directLog.includes(`#${seq} `)),
+    "直连日志列出全部 5 个带序号探针");
+  assert([0, 1, 2, 3, 4].every((seq) => proxyLog.includes(`#${seq} `)),
+    "代理日志也列出全部 5 个探针（同一轮序号）");
+  assert(/\+0ms/.test(proxyLog), "代理探针集中到达（间隔 0ms）");
+  assert(!/\+0ms/.test(directLog), "直连探针不是集中到达");
+
+  // stream mode on a second round: no buffering.
+  ids.probeMode.value = "stream";
+  const probeRoundsBefore2 = StubEventSource.instances.filter(
+    (s) => s.url.includes("/probe/rounds/")
+  ).length / 2;
+  ids.probeStart.dispatch("click");
+  await waitForProbeStreams(probeRoundsBefore2);
+  const streamCard = ids.probeCards.children[ids.probeCards.children.length - 1];
+  assert(/未见缓冲/.test(streamCard.querySelector(".verdict").textContent),
+    "逐条转发模式下卡片判定为未见缓冲");
+
+  // Rounds are isolated: each card only paired its own round_id events.
+  const idsOnCards = ids.probeCards.children.map((c) => c.querySelector(".pid").textContent);
+  assert(new Set(idsOnCards).size === idsOnCards.length, "两轮 round_id 不同、互不串扰");
 
   console.log("ALL UI CHECKS PASS");
 }

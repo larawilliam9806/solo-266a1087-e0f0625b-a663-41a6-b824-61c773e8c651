@@ -260,6 +260,97 @@
   .legend .q::before { background: var(--warn); }
   .legend .p::before { background: var(--danger); }
   .legend .d::before { background: var(--ok); }
+  /* ---- SSE probe comparison ---- */
+  .probe-controls {
+    display: flex;
+    gap: 14px;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    margin-top: 4px;
+  }
+  .probe-controls .field { flex: 1 1 200px; }
+  select {
+    width: 100%;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: #0d1526;
+    color: var(--text);
+    padding: 11px 13px;
+    font-size: 14px;
+    outline: none;
+    font-family: inherit;
+  }
+  select:focus { border-color: var(--accent); }
+  .probe-cards { display: grid; gap: 14px; margin-top: 16px; }
+  .probe-card {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: rgba(0,0,0,.14);
+    overflow: hidden;
+  }
+  .probe-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 15px;
+    background: var(--panel-2);
+    border-bottom: 1px solid var(--line);
+    flex-wrap: wrap;
+  }
+  .probe-head .pid {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #6f82a6;
+    font-size: 11px;
+  }
+  .verdict {
+    margin-left: auto;
+    font-size: 12px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .verdict.running { color: var(--accent); border-color: rgba(91,157,255,.45); }
+  .verdict.buffered { color: var(--warn); border-color: rgba(242,181,68,.5); }
+  .verdict.clean { color: var(--ok); border-color: rgba(53,196,141,.5); }
+  .verdict.unknown { color: var(--danger); border-color: rgba(255,107,129,.5); }
+  .probe-paths {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0;
+  }
+  @media (max-width: 760px) { .probe-paths { grid-template-columns: 1fr; } }
+  .probe-path { padding: 12px 15px; }
+  .probe-path + .probe-path { border-left: 1px solid var(--line); }
+  @media (max-width: 760px) { .probe-path + .probe-path { border-left: 0; border-top: 1px solid var(--line); } }
+  .probe-path h4 {
+    margin: 0 0 8px;
+    font-size: 12.5px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .probe-path .plog {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.9;
+    color: var(--text);
+    min-height: 34px;
+  }
+  .probe-path .plog .gap { color: var(--muted); }
+  .probe-path .plog .empty { color: #5d6f92; font-style: italic; font-family: inherit; }
+  .probe-foot {
+    padding: 10px 15px;
+    border-top: 1px solid var(--line);
+    background: rgba(0,0,0,.12);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .probe-foot button { padding: 6px 12px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -292,6 +383,30 @@
       <span class="d">已完成</span>
     </div>
     <div id="notice" class="notice"></div>
+  </section>
+
+  <section class="panel">
+    <h2 style="margin:0 0 6px;font-size:17px;">SSE 代理缓冲对照</h2>
+    <p class="hint" style="margin:0 0 14px;">
+      同一路探针同时走直连和本地代理两路 SSE：两路都接入网关后，按 200ms 间隔发出同一组 5 个带序号探针，探测不经过模型队列。
+      直连逐条到达、代理集中到达提示代理缓冲；两路都逐条到达则未见缓冲；超时少收等情况显示无法判定。
+    </p>
+    <div class="probe-controls">
+      <div class="field">
+        <label for="probeMode">代理转发方式</label>
+        <select id="probeMode">
+          <option value="stream">逐条转发（stream）</option>
+          <option value="buffer">攒到整轮结束再发（buffer）</option>
+        </select>
+      </div>
+      <div class="field" style="flex:2 1 280px;">
+        <label for="proxyBase">本地代理地址</label>
+        <input type="text" id="proxyBase" value="http://localhost:8081" spellcheck="false">
+      </div>
+      <button id="probeStart" type="button">发起 SSE 对照</button>
+      <button id="probeClear" class="ghost" type="button">清空对照</button>
+    </div>
+    <div id="probeCards" class="probe-cards"></div>
   </section>
 
   <section id="jobs" class="jobs"></section>
@@ -682,6 +797,264 @@
     for (const job of jobs.values()) {
       if (job.eventSource) job.eventSource.close();
     }
+    for (const card of probeCards.values()) {
+      if (card.directSource) card.directSource.close();
+      if (card.proxySource) card.proxySource.close();
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // SSE proxy-buffering comparison
+  //
+  // Each round has its own round_id; only events carrying that id are paired
+  // into the card, so two pages can run rounds at the same time without
+  // cross-talk.  Verdict logic is exposed on window.ProbeJudge for headless
+  // unit checks.
+  // -------------------------------------------------------------------------
+  const GAP_MS = 100;          // under 100 ms between probes counts as "together"
+  const CLIENT_TIMEOUT_MS = 40000;
+
+  function judgePath(arrivals, expectedCount) {
+    if (!Array.isArray(arrivals) || arrivals.length !== expectedCount) {
+      return { pattern: "incomplete", count: Array.isArray(arrivals) ? arrivals.length : 0 };
+    }
+    const seqs = arrivals.map((item) => item.seq);
+    if (seqs.some((seq, i) => seq !== i)) {
+      return { pattern: "unordered", count: arrivals.length };
+    }
+    const gaps = arrivals.slice(1).map((item, i) => item.t - arrivals[i].t);
+    if (gaps.length && gaps.every((gap) => gap < GAP_MS)) {
+      return { pattern: "burst", gaps, count: arrivals.length };
+    }
+    if (gaps.every((gap) => gap >= GAP_MS)) {
+      return { pattern: "spread", gaps, count: arrivals.length };
+    }
+    return { pattern: "mixed", gaps, count: arrivals.length };
+  }
+
+  function computeVerdict(direct, proxy, expectedCount) {
+    const d = judgePath(direct, expectedCount);
+    const p = judgePath(proxy, expectedCount);
+    let verdict = "unknown";
+    let reason = "无法判定";
+    if (d.pattern === "spread" && p.pattern === "burst") {
+      verdict = "buffered";
+      reason = "提示代理缓冲：直连逐条到达，代理集中到达";
+    } else if (d.pattern === "spread" && p.pattern === "spread") {
+      verdict = "clean";
+      reason = "未见缓冲：两路均逐条到达";
+    } else if (d.pattern === "incomplete" || p.pattern === "incomplete") {
+      reason = `无法判定：超时未收齐（直连 ${d.count}/${expectedCount}，代理 ${p.count}/${expectedCount}）`;
+    } else {
+      reason = `无法判定：到达形态不典型（直连 ${d.pattern}，代理 ${p.pattern}）`;
+    }
+    return { verdict, reason, direct: d, proxy: p };
+  }
+
+  window.ProbeJudge = { judgePath, computeVerdict, GAP_MS };
+
+  const probeCards = new Map();
+  const probeStartBtn = document.getElementById("probeStart");
+  const probeClearBtn = document.getElementById("probeClear");
+  const probeModeEl = document.getElementById("probeMode");
+  const proxyBaseEl = document.getElementById("proxyBase");
+  const probeCardsEl = document.getElementById("probeCards");
+  let probeConfig = { probe_count: 5, interval_ms: 200, proxy_public_url: "" };
+
+  fetch("/api/probe/config").then((resp) => resp.ok ? resp.json() : null)
+    .then((config) => {
+      if (!config) return;
+      probeConfig = config;
+      if (config.proxy_public_url) proxyBaseEl.value = config.proxy_public_url;
+    })
+    .catch(() => { /* defaults stay in place */ });
+
+  function renderProbeLog(card, role) {
+    const arrivals = card[role];
+    const el = card.el.querySelector(`.plog-${role}`);
+    if (!arrivals.length) {
+      el.innerHTML = '<span class="empty">等待接入…</span>';
+      return;
+    }
+    const lines = arrivals.map((item, i) => {
+      const gap = i === 0 ? "" :
+        `<span class="gap"> (+${item.t - arrivals[i - 1].t}ms)</span>`;
+      return `#${item.seq} @ ${item.t}ms${gap}`;
+    });
+    el.innerHTML = lines.map((line) => `<div>${line}</div>`).join("");
+  }
+
+  function renderProbeVerdict(card) {
+    const badge = card.el.querySelector(".verdict");
+    if (!card.finished) {
+      badge.className = "verdict running";
+      badge.textContent = card.aborted ? "已作废" : "探测进行中";
+      return;
+    }
+    const result = computeVerdict(card.direct, card.proxy, card.expectedCount);
+    card.result = result;
+    badge.className = `verdict ${result.verdict}`;
+    badge.textContent = {
+      buffered: "提示代理缓冲",
+      clean: "未见缓冲",
+      unknown: "无法判定",
+    }[result.verdict];
+    card.el.querySelector(".probe-reason").textContent = result.reason;
+  }
+
+  function finishCard(card, aborted) {
+    if (card.finished) return;
+    card.finished = true;
+    card.aborted = Boolean(aborted);
+    clearTimeout(card.timeoutHandle);
+    if (card.directSource) { card.directSource.close(); card.directSource = null; }
+    if (card.proxySource) { card.proxySource.close(); card.proxySource = null; }
+    renderProbeVerdict(card);
+  }
+
+  function bindProbeSource(card, role, source) {
+    const note = (type, data) => {
+      // Only pair events from this round; stale events of an old round are
+      // ignored even if a late frame arrives on a shared connection.
+      if (!data || data.round_id !== card.roundId) return;
+      if (type === "ready") {
+        card[`${role}Ready`] = true;
+      } else if (type === "probe") {
+        card[role].push({ seq: data.seq, t: Date.now() - card.startedAt });
+        renderProbeLog(card, role);
+      } else if (type === "round_end") {
+        card[`${role}Ended`] = true;
+        if (card.directEnded && card.proxyEnded) finishCard(card, false);
+      } else if (type === "round_abort") {
+        finishCard(card, true);
+      }
+    };
+    source.addEventListener("ready", (event) => {
+      try { note("ready", JSON.parse(event.data)); } catch (_) { /* ignore */ }
+    });
+    source.addEventListener("probe", (event) => {
+      try { note("probe", JSON.parse(event.data)); } catch (_) { /* ignore */ }
+    });
+    source.addEventListener("round_end", (event) => {
+      try { note("round_end", JSON.parse(event.data)); } catch (_) { /* ignore */ }
+    });
+    source.addEventListener("round_abort", (event) => {
+      try { note("round_abort", JSON.parse(event.data)); } catch (_) { finishCard(card, true); }
+    });
+    source.addEventListener("error", () => {
+      if (card.finished) return;
+      if (source.readyState === EventSource.CLOSED) {
+        card.el.querySelector(".probe-reason").textContent =
+          `${role === "direct" ? "直连" : "代理"}连接中断`;
+      }
+    });
+  }
+
+  function createProbeCard(roundId, mode, expectedCount) {
+    const el = document.createElement("article");
+    el.className = "probe-card";
+    el.innerHTML = `
+      <div class="probe-head">
+        <span class="badge running">进行中</span>
+        <span class="pid"></span>
+        <span class="hint mode-label"></span>
+        <span class="verdict running">探测进行中</span>
+      </div>
+      <div class="probe-paths">
+        <div class="probe-path">
+          <h4>直连（网关）</h4>
+          <div class="plog plog-direct"></div>
+        </div>
+        <div class="probe-path">
+          <h4>代理（本地 HTTP 代理）</h4>
+          <div class="plog plog-proxy"></div>
+        </div>
+      </div>
+      <div class="probe-foot">
+        <span class="probe-reason hint"></span>
+        <button class="ghost probe-cancel" type="button">终止本轮</button>
+      </div>`;
+    el.querySelector(".pid").textContent = roundId;
+    el.querySelector(".mode-label").textContent =
+      `模式：${mode === "buffer" ? "整轮缓冲" : "逐条转发"} · ${expectedCount} 个探针 / 间隔 ${probeConfig.interval_ms}ms`;
+
+    const card = {
+      roundId,
+      mode,
+      expectedCount,
+      el,
+      direct: [],
+      proxy: [],
+      directReady: false,
+      proxyReady: false,
+      directEnded: false,
+      proxyEnded: false,
+      directSource: null,
+      proxySource: null,
+      startedAt: Date.now(),
+      finished: false,
+      aborted: false,
+      result: null,
+      timeoutHandle: 0,
+    };
+    el.querySelector(".probe-cancel").addEventListener("click", () => {
+      finishCard(card, true);
+      card.el.querySelector(".probe-reason").textContent = "本轮已手动终止";
+    });
+    // Safety net: a half-connected round must not hang the card forever.
+    card.timeoutHandle = setTimeout(() => {
+      if (!card.finished) {
+        finishCard(card, true);
+        card.el.querySelector(".probe-reason").textContent =
+          "等待超时未收齐，按无法判定处理";
+      }
+    }, CLIENT_TIMEOUT_MS);
+
+    probeCards.set(roundId, card);
+    probeCardsEl.appendChild(el);
+    renderProbeLog(card, "direct");
+    renderProbeLog(card, "proxy");
+    return card;
+  }
+
+  async function startProbeRound() {
+    probeStartBtn.disabled = true;
+    try {
+      const resp = await fetch("/api/probe/rounds", { method: "POST" });
+      if (!resp.ok) throw new Error((await resp.text()).trim() || `HTTP ${resp.status}`);
+      const data = await resp.json();
+      const mode = probeModeEl.value;
+      const card = createProbeCard(data.round_id, mode, data.probe_count);
+
+      const directSource = new EventSource(
+        `/api/probe/rounds/${encodeURIComponent(data.round_id)}/events?role=direct`
+      );
+      const proxyBase = proxyBaseEl.value.trim().replace(/\/+$/, "");
+      const proxySource = new EventSource(
+        `${proxyBase}/api/probe/rounds/${encodeURIComponent(data.round_id)}/events` +
+        `?role=proxy&mode=${encodeURIComponent(mode)}`
+      );
+      card.directSource = directSource;
+      card.proxySource = proxySource;
+      bindProbeSource(card, "direct", directSource);
+      bindProbeSource(card, "proxy", proxySource);
+    } catch (err) {
+      toast("发起对照失败：" + err.message);
+    } finally {
+      probeStartBtn.disabled = false;
+    }
+  }
+
+  probeStartBtn.addEventListener("click", startProbeRound);
+  probeClearBtn.addEventListener("click", () => {
+    for (const card of probeCards.values()) {
+      clearTimeout(card.timeoutHandle);
+      if (card.directSource) card.directSource.close();
+      if (card.proxySource) card.proxySource.close();
+    }
+    probeCards.clear();
+    probeCardsEl.innerHTML = "";
+    toast("对照记录已清空");
   });
 })();
 </script>
